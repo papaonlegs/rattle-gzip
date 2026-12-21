@@ -79,6 +79,12 @@ genuinely needs one.
 
 ## What is proven, and what is only tested
 
+> **On the two marks.** Rattle's reference defines `#[total]` as "it doesn't
+> panic, and it ends", so `#![total]` already subsumes `#![never_panics]`: there
+> is one guarantee here, not two that add up. `#![never_panics]` is kept as
+> explicit documentation of intent, and because it is the narrower claim a reader
+> is most likely to be checking for.
+
 **Proven by the compiler** (`#![total]`, `#![never_panics]`): every function
 terminates, and none can panic on any input — no overflow, no index out of
 range, no shift past the word, no division by zero.
