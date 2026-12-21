@@ -1,0 +1,187 @@
+//! Self-checking tests for the gzip layer. Exits non-zero on any failure.
+//!
+//! The last group is the one that matters: a real GitHub release asset is
+//! decompressed and then read as a tar, entirely in Rattle, and the file pulled
+//! out of it is checked against its known contents. Each piece passing alone
+//! does not establish that the pieces fit together.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::vec::Vec;
+
+use rattle_gzip::{crc32, gunzip, is_gzip};
+use rattle_tar::find;
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
+    push_str(out, if ok { "ok   " } else { "FAIL " });
+    push_str(out, label);
+    out.push(b'\n');
+    if !ok {
+        *fails += 1;
+    }
+}
+
+fn main() -> io::Result<ExitCode> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut fails: u32 = 0;
+
+    let args: Vec<String> = env::args().collect();
+    let dir = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::from("/root/tarfix")
+    };
+
+    // CRC-32 against the published check values.
+    push_str(&mut out, "CRC-32 (IEEE 802.3, as gzip uses it)\n");
+    say(&mut out, &mut fails, crc32("".as_bytes()) == 0, "  crc32(\"\") == 0");
+    say(&mut out, &mut fails, crc32("a".as_bytes()) == 0xe8b7be43, "  crc32(\"a\")");
+    // The standard check value every CRC-32 implementation is measured against.
+    say(
+        &mut out,
+        &mut fails,
+        crc32("123456789".as_bytes()) == 0xcbf43926,
+        "  crc32(\"123456789\") == 0xcbf43926, the standard check value",
+    );
+    say(
+        &mut out,
+        &mut fails,
+        crc32("The quick brown fox jumps over the lazy dog".as_bytes()) == 0x414fa339,
+        "  crc32(\"The quick brown fox...\")",
+    );
+
+    push_str(&mut out, "\nmember recognition\n");
+    let not_gz: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+    say(&mut out, &mut fails, !is_gzip(&not_gz), "  a zip file is not a gzip member");
+    let empty: [u8; 0] = [];
+    say(&mut out, &mut fails, !is_gzip(&empty), "  empty input is not a gzip member");
+
+    push_str(&mut out, "\nmalformed members are refused, not guessed\n");
+    say(&mut out, &mut fails, gunzip(&empty).is_err(), "  empty input");
+    let short: [u8; 6] = [0x1f, 0x8b, 8, 0, 0, 0];
+    say(&mut out, &mut fails, gunzip(&short).is_err(), "  truncated header");
+    let wrong_method: [u8; 20] = [0x1f, 0x8b, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    say(&mut out, &mut fails, gunzip(&wrong_method).is_err(), "  compression method other than deflate");
+    // A header claiming an FNAME field that never terminates.
+    let unterminated: [u8; 14] = [0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c', b'd'];
+    say(&mut out, &mut fails, gunzip(&unterminated).is_err(), "  an unterminated FNAME field");
+
+    // The real thing: a GitHub release asset, decompressed and then read as tar.
+    push_str(&mut out, "\na real release asset, gzip then tar, all in Rattle\n");
+    let mut path = String::new();
+    path.push_str(dir.as_str());
+    path.push_str("/rattle-crypto-0.3.0.tar.gz");
+    match fs::read(path.as_str()) {
+        Ok(gz) => {
+            let g = gz.as_slice();
+            say(&mut out, &mut fails, is_gzip(g), "  recognised as a gzip member");
+            match gunzip(g) {
+                Ok(tar) => {
+                    say(&mut out, &mut fails, true, "  decompressed, CRC-32 and ISIZE both checked");
+                    // Byte-for-byte against what the system gzip produced.
+                    let mut rpath = String::new();
+                    rpath.push_str(dir.as_str());
+                    rpath.push_str("/release.tar");
+                    match fs::read(rpath.as_str()) {
+                        Ok(reference) => {
+                            let same = reference.len() == tar.len() && {
+                                let mut i: usize = 0;
+                                let mut eq = true;
+                                while i < tar.len() {
+                                    if tar[i] != reference[i] {
+                                        eq = false;
+                                    }
+                                    i += 1;
+                                }
+                                eq
+                            };
+                            say(
+                                &mut out,
+                                &mut fails,
+                                same,
+                                "  byte-identical to what the system gzip produced",
+                            );
+                        }
+                        Err(_) => say(&mut out, &mut fails, false, "  could not read the reference tar"),
+                    }
+                    // And the whole point: read a file out of it.
+                    let t = tar.as_slice();
+                    match find(t, "rattle-crypto-0.3.0/MODULE.bazel".as_bytes()) {
+                        Some((start, size)) => {
+                            say(&mut out, &mut fails, true, "  tar reader found MODULE.bazel inside it");
+                            let mut text: Vec<u8> = Vec::new();
+                            let mut i: usize = 0;
+                            while i < size {
+                                text.push(t[start + i]);
+                                i += 1;
+                            }
+                            let needle = "version = \"0.3.0\"".as_bytes();
+                            let mut seen = false;
+                            let mut p: usize = 0;
+                            while p + needle.len() <= text.len() {
+                                let mut j: usize = 0;
+                                let mut eq = true;
+                                while j < needle.len() {
+                                    if text[p + j] != needle[j] {
+                                        eq = false;
+                                    }
+                                    j += 1;
+                                }
+                                if eq {
+                                    seen = true;
+                                }
+                                p += 1;
+                            }
+                            say(&mut out, &mut fails, seen, "  and it declares version 0.3.0");
+                        }
+                        None => say(&mut out, &mut fails, false, "  tar reader found MODULE.bazel inside it"),
+                    }
+                }
+                Err(_) => say(&mut out, &mut fails, false, "  decompressed"),
+            }
+
+            // Corruption must be caught, not passed through. Flipping one bit in
+            // the compressed stream has to fail some check.
+            let mut broken: Vec<u8> = Vec::new();
+            let mut i: usize = 0;
+            while i < gz.len() {
+                broken.push(gz[i]);
+                i += 1;
+            }
+            if broken.len() > 40 {
+                broken[30] = broken[30] ^ 1;
+                say(
+                    &mut out,
+                    &mut fails,
+                    gunzip(broken.as_slice()).is_err(),
+                    "  a single flipped bit in the stream is caught",
+                );
+            }
+        }
+        Err(_) => say(&mut out, &mut fails, false, "  could not read the release asset"),
+    }
+
+    if fails == 0 {
+        push_str(&mut out, "\nPASS — every case behaved as expected.\n");
+    } else {
+        push_str(&mut out, "\nFAILED\n");
+    }
+    io::stdout().write_all(out.as_slice())?;
+    Ok(if fails == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}

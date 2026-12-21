@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_gzip",
+    deps = [
+        # The DEFLATE decoder itself — formally verified, Apache-2.0, upstream.
+        # This crate only adds the gzip framing around it.
+        "@rattle//examples/zlib/inflate",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,261 @@
+//! gzip (RFC 1952) framing and CRC-32 for Rattle, in plain Rattle.
+//!
+//! Rattle ships a formally verified DEFLATE decoder — `examples/zlib/inflate`,
+//! whose `inflate` carries `ensures { specs.Inflates input.now out.new result }`
+//! — but nothing that reads a `.gz`. The member header, the trailer and CRC-32
+//! are all missing, and CRC-32 appears nowhere in the Rattle tree at all. This
+//! crate is that missing layer, and nothing more: the decompression itself is
+//! the upstream decoder's, unmodified.
+//!
+//! Plain Rattle under `#![total]` and `#![never_panics]`. A gzip member is
+//! attacker-shaped data by nature — its own header says how far to skip and its
+//! own trailer says how much to allocate — so a parser for it is worth proving
+//! cannot panic rather than hoping.
+
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::vec::Vec;
+
+use inflate::inflate;
+
+/// The fixed part of a member header: magic, method, flags, mtime, extra flags
+/// and OS.
+const HEADER_LEN: usize = 10;
+
+/// The trailer: CRC-32 then ISIZE, both little-endian.
+const TRAILER_LEN: usize = 8;
+
+/// DEFLATE is the only compression method gzip ever defined.
+const METHOD_DEFLATE: u8 = 8;
+
+// Flag bits in the header's FLG byte.
+const FHCRC: u8 = 2;
+const FEXTRA: u8 = 4;
+const FNAME: u8 = 8;
+const FCOMMENT: u8 = 16;
+
+/// A member claiming to expand past this is refused rather than allocated.
+///
+/// ISIZE is attacker-controlled and only four bytes wide, so without a cap a
+/// four-byte field can ask for 4 GiB. 256 MiB is far more than any source
+/// archive, and the limit is a parameter of `gunzip_limited` for callers that
+/// genuinely need more.
+pub const DEFAULT_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Why a member could not be read.
+///
+/// Each case is a distinct refusal rather than a generic failure, because the
+/// difference between "this is not a gzip file" and "this gzip file has been
+/// corrupted" is the difference between a user error and an integrity alarm.
+#[derive(Drop, Debug)]
+pub enum GzipError {
+    /// Not a gzip member: the first two bytes are not `1f 8b`.
+    BadMagic,
+    /// A compression method other than DEFLATE.
+    BadMethod,
+    /// The data ends inside the header, the stream or the trailer.
+    Truncated,
+    /// The DEFLATE stream itself is invalid.
+    BadDeflate,
+    /// The stream decoded, but to a different length than ISIZE claims.
+    LengthMismatch,
+    /// The stream decoded, but its CRC-32 is not the one in the trailer.
+    ChecksumMismatch,
+    /// ISIZE claims more than the caller's limit allows.
+    TooLarge,
+    /// Bytes remain after the first member. Concatenated members are legal
+    /// gzip, and this says so rather than silently returning only the first —
+    /// which is the quiet way to lose data.
+    MultiMember,
+}
+
+/// CRC-32 as gzip uses it: the IEEE 802.3 polynomial, reflected, with the input
+/// and output both inverted.
+///
+/// Written a bit at a time rather than with a 256-entry table. The table is the
+/// faster form, but it has to be built somewhere, and for verifying a few
+/// archives the eight shifts per byte cost nothing worth the extra surface.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    let mut i: usize = 0;
+    while i < data.len() {
+        crc = crc ^ (data[i] as u32);
+        let mut bit: usize = 0;
+        while bit < 8 {
+            // The reflected polynomial. Only applied when the low bit is set,
+            // and chosen branchlessly so the shift happens either way.
+            let mask: u32 = if (crc & 1) == 1 { 0xedb8_8320 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// Read a little-endian u32 at `at`.
+fn le_u32(data: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length data.now }
+{
+    (data[at] as u32)
+        | ((data[at + 1] as u32) << 8)
+        | ((data[at + 2] as u32) << 16)
+        | ((data[at + 3] as u32) << 24)
+}
+
+/// Where the DEFLATE stream starts, having stepped over every optional field the
+/// flags announce.
+///
+/// This is the part of gzip that is easy to get wrong: each optional field is
+/// variable length, and two of them are NUL-terminated, so a member can direct a
+/// reader past the end of the buffer if it is believed without checking.
+fn payload_start(data: &[u8]) -> Result<usize, GzipError> {
+    if data.len() < HEADER_LEN {
+        return Err(GzipError::Truncated);
+    }
+    if data[0] != 0x1f || data[1] != 0x8b {
+        return Err(GzipError::BadMagic);
+    }
+    if data[2] != METHOD_DEFLATE {
+        return Err(GzipError::BadMethod);
+    }
+    let flags = data[3];
+    let mut at: usize = HEADER_LEN;
+
+    if (flags & FEXTRA) != 0 {
+        if at > data.len() - 2 {
+            return Err(GzipError::Truncated);
+        }
+        let xlen = (data[at] as usize) | ((data[at + 1] as usize) << 8);
+        at += 2;
+        // `xlen` is at most 65535, so this cannot overrun a `usize`; the check
+        // against the buffer still has to happen.
+        if xlen > data.len() - at {
+            return Err(GzipError::Truncated);
+        }
+        at += xlen;
+    }
+
+    if (flags & FNAME) != 0 {
+        let next = skip_nul_terminated(data, at);
+        if next == 0 {
+            return Err(GzipError::Truncated);
+        }
+        at = next;
+    }
+
+    if (flags & FCOMMENT) != 0 {
+        let next = skip_nul_terminated(data, at);
+        if next == 0 {
+            return Err(GzipError::Truncated);
+        }
+        at = next;
+    }
+
+    if (flags & FHCRC) != 0 {
+        // Compared as a subtraction, not `at + 2 > data.len()`: `at` has just
+        // been advanced by fields the member itself sized, so the sum is the
+        // expression that can overflow.
+        if at > data.len() - 2 {
+            return Err(GzipError::Truncated);
+        }
+        at += 2;
+    }
+
+    Ok(at)
+}
+
+/// Step over a NUL-terminated field, returning the offset just past the NUL, or
+/// `0` if the field is unterminated — a truncated member rather than an empty
+/// field.
+///
+/// `0` as the sentinel rather than `Option<usize>` for one reason: the
+/// `ensures` below. It is what lets `payload_start` keep its own `at ≤ len`
+/// invariant across two of these calls in a row, and it is statable about a
+/// `usize` where the equivalent for an `Option<usize>` needs an option-lifted
+/// predicate. `0` is never a real answer, since the result is at least
+/// `from + 1`.
+fn skip_nul_terminated(data: &[u8], from: usize) -> usize
+    requires { from ≤ length data.now }
+    ensures { result ≤ length data.now }
+{
+    let mut i: usize = from;
+    let mut found: usize = 0;
+    while i < data.len() {
+        if data[i] == 0 {
+            found = i + 1;
+            i = data.len();
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+/// Decompress one gzip member, with the default size limit.
+pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, GzipError> {
+    gunzip_limited(data, DEFAULT_LIMIT)
+}
+
+/// Decompress one gzip member, refusing anything that claims to expand past
+/// `limit`.
+///
+/// Both integrity checks the format provides are enforced: the decoded length
+/// against ISIZE and the decoded bytes against the stored CRC-32. A gunzip that
+/// skips them will happily return corrupted data, which for anything downstream
+/// of an archive is worse than an error.
+pub fn gunzip_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, GzipError> {
+    let start = payload_start(data)?;
+
+    // The trailer sits at the very end. `start` is already known to be within
+    // the buffer, so this subtraction is the safe direction to compare in.
+    if data.len() < TRAILER_LEN || start > data.len() - TRAILER_LEN {
+        return Err(GzipError::Truncated);
+    }
+    let trailer = data.len() - TRAILER_LEN;
+    let want_crc = le_u32(data, trailer);
+    let want_size = le_u32(data, trailer + 4) as usize;
+
+    if want_size > limit {
+        return Err(GzipError::TooLarge);
+    }
+
+    // ISIZE gives the exact output length, so the buffer is sized once and
+    // never grown. That is the one convenience gzip's trailer buys a decoder.
+    let mut out: Vec<u8> = Vec::new();
+    let mut n: usize = 0;
+    while n < want_size {
+        out.push(0);
+        n += 1;
+    }
+
+    let stream = &data[start..trailer];
+    let (written, read) = match inflate(stream, out.as_mut_slice()) {
+        Ok(pair) => pair,
+        Err(_) => return Err(GzipError::BadDeflate),
+    };
+
+    if written != want_size {
+        return Err(GzipError::LengthMismatch);
+    }
+    if crc32(out.as_slice()) != want_crc {
+        return Err(GzipError::ChecksumMismatch);
+    }
+    // Anything after the stream and before the trailer is a further member.
+    // Saying so beats returning the first one and dropping the rest.
+    if read < trailer - start {
+        return Err(GzipError::MultiMember);
+    }
+
+    Ok(out)
+}
+
+/// Is this plausibly a gzip member? Checks the magic and method only.
+///
+/// Useful for deciding whether to call `gunzip` at all, when the caller holds
+/// bytes that might be either a `.tar` or a `.tar.gz`.
+pub fn is_gzip(data: &[u8]) -> bool {
+    data.len() >= 3 && data[0] == 0x1f && data[1] == 0x8b && data[2] == METHOD_DEFLATE
+}

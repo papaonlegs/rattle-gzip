@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget, ◌≡◌
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rattle_gzip.crate.given {𝓁} use crc32-given, gunzip_limited-given, skip_nul_terminated-given
+from native.List use length
+
+abbrev pub crc32 : crc32-given
+crc32 = record {
+  loop-i = λ now. now.i ≤ length now.args.data.now;
+  loop-i-measure = λ now. length now.args.data - now.i;
+  loop-bit = λ now. now.bit ≤ 8;
+  loop-bit-measure = λ now. 8 - now.bit;
+}
+
+abbrev pub skip_nul_terminated : skip_nul_terminated-given
+skip_nul_terminated = record {
+  loop-i = λ now. (now.from ≤ now.i) × (now.i ≤ length now.args.data.now) × (now.found ≤ length now.args.data.now);
+  loop-i-measure = λ now. length now.args.data - now.i;
+}
+
+abbrev pub gunzip_limited : gunzip_limited-given
+gunzip_limited = record {
+  loop-n = λ now. (now.n ≤ now.want_size) × (length now.out ≡ now.n);
+  loop-n-measure = λ now. now.want_size - now.n;
+}
