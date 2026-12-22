@@ -4,184 +4,202 @@
 //! decompressed and then read as a tar, entirely in Rattle, and the file pulled
 //! out of it is checked against its known contents. Each piece passing alone
 //! does not establish that the pieces fit together.
-#![dialect(Rust)]
+//!
+//! Plain Rattle, not the Rust dialect. Every check is a `#[total]` function
+//! that writes into a report buffer, so the build proves the checks can't panic
+//! or hang on any input. Only `main`, which reads the fixtures and prints, is
+//! `#[unconfined] #[partial]`.
+#![targets("x86_64-linux")]
 
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::string::String;
 use std::vec::Vec;
 
 use rattle_gzip::{crc32, gunzip, is_gzip};
 use rattle_tar::find;
 
+#[total]
 fn push_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        out.push(b[i]);
-        i += 1;
-    }
+    out.extend_from_slice(s.as_bytes());
 }
 
+#[total]
 fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
     push_str(out, if ok { "ok   " } else { "FAIL " });
     push_str(out, label);
     out.push(b'\n');
     if !ok {
-        *fails += 1;
+        *fails = fails.saturating_add(1);
     }
 }
 
-fn main() -> io::Result<ExitCode> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut fails: u32 = 0;
+/// Whether `needle` occurs anywhere in `hay`.
+#[total]
+fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
 
-    let args: Vec<String> = env::args().collect();
-    let dir = if args.len() > 1 {
-        args[1].clone()
-    } else {
-        String::from("/root/tarfix")
-    };
-
+/// CRC-32, recognition and refusal: no fixtures needed.
+#[total]
+fn check_units(out: &mut Vec<u8>, fails: &mut u32) {
     // CRC-32 against the published check values.
-    push_str(&mut out, "CRC-32 (IEEE 802.3, as gzip uses it)\n");
-    say(&mut out, &mut fails, crc32("".as_bytes()) == 0, "  crc32(\"\") == 0");
-    say(&mut out, &mut fails, crc32("a".as_bytes()) == 0xe8b7be43, "  crc32(\"a\")");
+    push_str(out, "CRC-32 (IEEE 802.3, as gzip uses it)\n");
+    say(out, fails, crc32("".as_bytes()) == 0, "  crc32(\"\") == 0");
+    say(out, fails, crc32("a".as_bytes()) == 0xe8b7be43, "  crc32(\"a\")");
     // The standard check value every CRC-32 implementation is measured against.
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         crc32("123456789".as_bytes()) == 0xcbf43926,
         "  crc32(\"123456789\") == 0xcbf43926, the standard check value",
     );
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         crc32("The quick brown fox jumps over the lazy dog".as_bytes()) == 0x414fa339,
         "  crc32(\"The quick brown fox...\")",
     );
 
-    push_str(&mut out, "\nmember recognition\n");
+    push_str(out, "\nmember recognition\n");
     let not_gz: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
-    say(&mut out, &mut fails, !is_gzip(&not_gz), "  a zip file is not a gzip member");
+    say(out, fails, !is_gzip(&not_gz), "  a zip file is not a gzip member");
     let empty: [u8; 0] = [];
-    say(&mut out, &mut fails, !is_gzip(&empty), "  empty input is not a gzip member");
+    say(out, fails, !is_gzip(&empty), "  empty input is not a gzip member");
 
-    push_str(&mut out, "\nmalformed members are refused, not guessed\n");
-    say(&mut out, &mut fails, gunzip(&empty).is_err(), "  empty input");
+    push_str(out, "\nmalformed members are refused, not guessed\n");
+    say(out, fails, gunzip(&empty).is_err(), "  empty input");
     let short: [u8; 6] = [0x1f, 0x8b, 8, 0, 0, 0];
-    say(&mut out, &mut fails, gunzip(&short).is_err(), "  truncated header");
+    say(out, fails, gunzip(&short).is_err(), "  truncated header");
     let wrong_method: [u8; 20] = [0x1f, 0x8b, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    say(&mut out, &mut fails, gunzip(&wrong_method).is_err(), "  compression method other than deflate");
+    say(out, fails, gunzip(&wrong_method).is_err(), "  compression method other than deflate");
     // A header claiming an FNAME field that never terminates.
     let unterminated: [u8; 14] = [0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c', b'd'];
-    say(&mut out, &mut fails, gunzip(&unterminated).is_err(), "  an unterminated FNAME field");
+    say(out, fails, gunzip(&unterminated).is_err(), "  an unterminated FNAME field");
+}
 
-    // The real thing: a GitHub release asset, decompressed and then read as tar.
-    push_str(&mut out, "\na real release asset, gzip then tar, all in Rattle\n");
-    let mut path = String::new();
-    path.push_str(dir.as_str());
-    path.push_str("/rattle-crypto-0.3.0.tar.gz");
-    match fs::read(path.as_str()) {
-        Ok(gz) => {
-            let g = gz.as_slice();
-            say(&mut out, &mut fails, is_gzip(g), "  recognised as a gzip member");
-            match gunzip(g) {
-                Ok(tar) => {
-                    say(&mut out, &mut fails, true, "  decompressed, CRC-32 and ISIZE both checked");
-                    // Byte-for-byte against what the system gzip produced.
-                    let mut rpath = String::new();
-                    rpath.push_str(dir.as_str());
-                    rpath.push_str("/release.tar");
-                    match fs::read(rpath.as_str()) {
-                        Ok(reference) => {
-                            let same = reference.len() == tar.len() && {
-                                let mut i: usize = 0;
-                                let mut eq = true;
-                                while i < tar.len() {
-                                    if tar[i] != reference[i] {
-                                        eq = false;
-                                    }
-                                    i += 1;
-                                }
-                                eq
-                            };
-                            say(
-                                &mut out,
-                                &mut fails,
-                                same,
-                                "  byte-identical to what the system gzip produced",
-                            );
-                        }
-                        Err(_) => say(&mut out, &mut fails, false, "  could not read the reference tar"),
-                    }
-                    // And the whole point: read a file out of it.
-                    let t = tar.as_slice();
-                    match find(t, "rattle-crypto-0.3.0/MODULE.bazel".as_bytes()) {
-                        Some((start, size)) => {
-                            say(&mut out, &mut fails, true, "  tar reader found MODULE.bazel inside it");
-                            let mut text: Vec<u8> = Vec::new();
-                            let mut i: usize = 0;
-                            while i < size {
-                                text.push(t[start + i]);
-                                i += 1;
-                            }
-                            let needle = "version = \"0.3.0\"".as_bytes();
-                            let mut seen = false;
-                            let mut p: usize = 0;
-                            while p + needle.len() <= text.len() {
-                                let mut j: usize = 0;
-                                let mut eq = true;
-                                while j < needle.len() {
-                                    if text[p + j] != needle[j] {
-                                        eq = false;
-                                    }
-                                    j += 1;
-                                }
-                                if eq {
-                                    seen = true;
-                                }
-                                p += 1;
-                            }
-                            say(&mut out, &mut fails, seen, "  and it declares version 0.3.0");
-                        }
-                        None => say(&mut out, &mut fails, false, "  tar reader found MODULE.bazel inside it"),
-                    }
+/// The real thing: a GitHub release asset, decompressed and then read as tar.
+/// `gz` is the asset and `reference` what the system gzip made of it; either is
+/// `None` if its fixture could not be read.
+#[total]
+fn check_release(out: &mut Vec<u8>, fails: &mut u32, gz: &Option<Vec<u8>>, reference: &Option<Vec<u8>>) {
+    push_str(out, "\na real release asset, gzip then tar, all in Rattle\n");
+    let g = match gz {
+        Some(bytes) => bytes.as_slice(),
+        None => {
+            say(out, fails, false, "  could not read the release asset");
+            return;
+        }
+    };
+    say(out, fails, is_gzip(g), "  recognised as a gzip member");
+    match gunzip(g) {
+        Ok(tar) => {
+            say(out, fails, true, "  decompressed, CRC-32 and ISIZE both checked");
+            // Byte-for-byte against what the system gzip produced.
+            match reference {
+                Some(r) => say(
+                    out,
+                    fails,
+                    r.as_slice() == tar.as_slice(),
+                    "  byte-identical to what the system gzip produced",
+                ),
+                None => say(out, fails, false, "  could not read the reference tar"),
+            }
+            // And the whole point: read a file out of it.
+            let t = tar.as_slice();
+            match find(t, "rattle-crypto-0.3.0/MODULE.bazel".as_bytes()) {
+                Some((start, size)) => {
+                    say(out, fails, true, "  tar reader found MODULE.bazel inside it");
+                    let seen = match start.checked_add(size) {
+                        Some(end) => match t.get(start..end) {
+                            Some(text) => has_sub(text, "version = \"0.3.0\"".as_bytes()),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    say(out, fails, seen, "  and it declares version 0.3.0");
                 }
-                Err(_) => say(&mut out, &mut fails, false, "  decompressed"),
-            }
-
-            // Corruption must be caught, not passed through. Flipping one bit in
-            // the compressed stream has to fail some check.
-            let mut broken: Vec<u8> = Vec::new();
-            let mut i: usize = 0;
-            while i < gz.len() {
-                broken.push(gz[i]);
-                i += 1;
-            }
-            if broken.len() > 40 {
-                broken[30] = broken[30] ^ 1;
-                say(
-                    &mut out,
-                    &mut fails,
-                    gunzip(broken.as_slice()).is_err(),
-                    "  a single flipped bit in the stream is caught",
-                );
+                None => say(out, fails, false, "  tar reader found MODULE.bazel inside it"),
             }
         }
-        Err(_) => say(&mut out, &mut fails, false, "  could not read the release asset"),
+        Err(_) => say(out, fails, false, "  decompressed"),
     }
+
+    // Corruption must be caught, not passed through. Flipping one bit in
+    // the compressed stream has to fail some check.
+    if g.len() > 40 {
+        let mut broken: Vec<u8> = Vec::new();
+        broken.extend_from_slice(g);
+        match broken.get_mut(30) {
+            Some(b) => *b = *b ^ 1,
+            None => {}
+        }
+        say(
+            out,
+            fails,
+            gunzip(broken.as_slice()).is_err(),
+            "  a single flipped bit in the stream is caught",
+        );
+
+        // The bit above breaks the DEFLATE stream itself, so it never reaches
+        // the CRC. This one leaves the stream intact and flips a bit of the
+        // stored CRC-32 (the first trailer byte), which only the CRC check can
+        // see. Without it, a gunzip that skipped the check passed every case.
+        let mut bad_crc: Vec<u8> = Vec::new();
+        bad_crc.extend_from_slice(g);
+        let at = g.len().saturating_sub(8);
+        match bad_crc.get_mut(at) {
+            Some(b) => *b = *b ^ 1,
+            None => {}
+        }
+        say(
+            out,
+            fails,
+            gunzip(bad_crc.as_slice()).is_err(),
+            "  a wrong CRC-32 in the trailer is caught",
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn read(dir: &str, name: &str) -> Option<Vec<u8>> {
+    let mut path = String::new();
+    path.push_str(dir);
+    path.push_str("/");
+    path.push_str(name);
+    fs::read(path.as_str()).ok()
+}
+
+#[unconfined]
+#[partial]
+fn main() -> ExitCode {
+    let mut out: Vec<u8> = Vec::new();
+    let mut fails: u32 = 0;
+
+    let args: Vec<String> = env::args().collect();
+    let dir = match args.get(1) {
+        Some(d) => d.clone(),
+        None => String::from("/root/tarfix"),
+    };
+
+    check_units(&mut out, &mut fails);
+    let gz = read(dir.as_str(), "rattle-crypto-0.3.0.tar.gz");
+    // The old harness read the reference only once the asset had decompressed;
+    // reading it up front changes nothing it reports.
+    let reference = read(dir.as_str(), "release.tar");
+    check_release(&mut out, &mut fails, &gz, &reference);
 
     if fails == 0 {
         push_str(&mut out, "\nPASS — every case behaved as expected.\n");
     } else {
         push_str(&mut out, "\nFAILED\n");
     }
-    io::stdout().write_all(out.as_slice())?;
-    Ok(if fails == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    let _ = io::stdout().write_all(out.as_slice());
+    if fails == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

@@ -20,7 +20,7 @@ is upstream's, unmodified** — this adds the envelope around it.
 
 ```starlark
 # MODULE.bazel
-bazel_dep(name = "rattle_gzip", version = "0.1.0")
+bazel_dep(name = "rattle_gzip", version = "0.1.1")
 
 # Rattle publishes no versioned releases, so it still needs an override. A local
 # checkout is required in practice: the compiler is produced by ./bootstrap.sh
@@ -122,7 +122,7 @@ tests/make-fixtures.sh /tmp/rattle-gzip-fixtures
 bazel run //tests/cases:cases -- /tmp/rattle-gzip-fixtures
 ```
 
-16 cases, self-checking — exits non-zero on any failure:
+17 cases, self-checking — exits non-zero on any failure:
 
 | Group | What it checks |
 |---|---|
@@ -130,11 +130,26 @@ bazel run //tests/cases:cases -- /tmp/rattle-gzip-fixtures
 | Recognition | a zip file and empty input are not gzip members |
 | Refusal | empty input, truncated header, a method other than DEFLATE, an unterminated FNAME field |
 | **End to end** | a real GitHub release asset decompressed, verified **byte-identical to what the system gzip produces**, then handed to [`rattle-tar`](https://github.com/papaonlegs/rattle-tar) to pull `MODULE.bazel` out and confirm its declared version |
-| Corruption | one flipped bit in the compressed stream is caught |
+| Corruption | one flipped bit in the compressed stream is caught, and so is one flipped bit in the stored CRC-32 (since 0.1.1) |
 
 The end-to-end case is the one worth having. Each piece passing alone does not
 establish that the pieces fit together, and "gzip then tar, entirely in Rattle,
 over bytes GitHub actually served" is the thing a caller wants to be true.
+
+The harness is plain Rattle (since 0.1.1). Each check is a `#[total]` function
+that writes into a report buffer, so the build proves the checks can't panic or
+hang on any input; only `main`, which reads the fixtures and prints, is
+`#[unconfined] #[partial]`. `rattle_tar` is a `dev_dependency`, resolved through
+the registry in `.bazelrc`; in 0.1.0 the test target named `@rattle_tar` without
+declaring it, so `bazel build //...` failed in a fresh checkout. These planted
+bugs were each caught (exit 1) and then reverted:
+
+- `crc32` without its final inversion: the four CRC-32 vectors and the
+  end-to-end decompression fail;
+- `gunzip` skipping the trailer's CRC-32 comparison: `a wrong CRC-32 in the
+  trailer is caught` fails. Before that case was added, this bug passed every
+  case, because the flipped bit in the stream breaks DEFLATE before the CRC is
+  reached.
 
 ## Licence
 
